@@ -7,6 +7,7 @@ from pathlib import Path
 from scrapy import signals
 from scrapy.utils.defer import deferred_from_coro
 from twisted.internet.task import LoopingCall
+from weibo.video import DISK_RESERVE
 
 
 def atomic_json(path, value):
@@ -50,6 +51,8 @@ class Progress:
         value = dict(getattr(self, 'current', {}))
         for key, current in [('pages', getattr(spider, 'page_count', 0)),
                              ('saved', stats.get_value('item_scraped_count', 0)),
+                             ('videos', stats.get_value('video/saved', 0)),
+                             ('video_failed', stats.get_value('video/failed', 0)),
                              ('failed', stats.get_value('item_dropped_count', 0) +
                               stats.get_value('downloader/exception_count', 0))]:
             value[key] = self.previous.get(key, 0) + current
@@ -58,7 +61,7 @@ class Progress:
         atomic_json(self.folder / 'progress.json', value)
         if not reason and not self.closing:
             stop = (self.folder / 'stop').exists()
-            low_disk = shutil.disk_usage(self.folder).free < 512 * 1024 * 1024
+            low_disk = shutil.disk_usage(self.folder).free < DISK_RESERVE
             pool = Path(self.crawler.settings['WEIBO_ADMIN_POOL'])
             try:
                 no_cookies = not any(c['enabled'] for c in json.loads(pool.read_text(encoding='utf-8')))

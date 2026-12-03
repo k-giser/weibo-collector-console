@@ -9,6 +9,7 @@ import time
 import warnings
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+from weibo.video import VideoError, video_path
 
 
 class ViewError(Exception):
@@ -17,14 +18,31 @@ class ViewError(Exception):
         self.status = status
 
 
-@contextmanager
-def database(manager, job_id):
+def task_folder(manager, job_id):
     with manager.lock:
         if not any(j['id'] == job_id for j in manager.state['jobs']):
             raise ViewError('任务不存在', 404)
-        path = (manager.folder / job_id / 'weibo.db').resolve()
-        if not path.is_relative_to(manager.folder):
+        folder = (manager.folder / job_id).resolve()
+        if not folder.is_relative_to(manager.folder):
             raise ViewError('任务路径无效', 404)
+        return folder
+
+
+def task_video(folder, post_id):
+    try:
+        path = video_path(folder, post_id)
+    except VideoError:
+        raise ViewError('视频不存在', 404) from None
+    if not path.is_file():
+        raise ViewError('视频尚未保存', 404)
+    return path
+
+
+@contextmanager
+def database(manager, job_id):
+    path = (task_folder(manager, job_id) / 'weibo.db').resolve()
+    if not path.is_relative_to(manager.folder):
+        raise ViewError('任务路径无效', 404)
     if not path.is_file():
         raise ViewError('此任务尚未保存采集数据', 404)
     conn = None
@@ -98,7 +116,7 @@ def list_posts(conn, params):
     return {'items': items, 'next': encode_cursor(rows[19]) if len(rows) > 20 else None}
 
 
-def detail(conn, ident):
+def detail(conn, ident, folder=None):
     row = conn.execute('SELECT id,bid,user_id,screen_name,text,created_at,source,location,topics,at_users,'
         'attitudes_count,comments_count,reposts_count,retweet_id,user_authentication,vip_type,vip_level '
         'FROM weibo WHERE id=?', (ident,)).fetchone()
@@ -107,6 +125,13 @@ def detail(conn, ident):
     result = dict(row)
     result['images'] = [r[0] for r in conn.execute(
         'SELECT seq FROM weibo_image WHERE weibo_id=? ORDER BY seq', (ident,))]
+    result['has_video'] = False
+    if folder is not None:
+        try:
+            task_video(folder, ident)
+            result['has_video'] = True
+        except ViewError:
+            pass
     return result
 
 

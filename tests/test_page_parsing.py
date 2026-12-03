@@ -97,6 +97,29 @@ def test_first_card_created_at_new_format():
     assert items[0]['weibo']['created_at'] == '2023-07-31 23:59'
 
 
+@pytest.mark.parametrize('keyword', ['北京洪涝', '北京#洪涝#', '北京 A&B + 100%'])
+def test_search_request_preserves_complete_keyword(keyword):
+    from urllib.parse import parse_qs, urlsplit
+
+    spider = make_spider()
+    spider.keyword_list = spider.load_keyword_list([keyword])
+    request = next(spider.start_requests())
+    url = urlsplit(request.url)
+    assert not url.fragment
+    assert parse_qs(url.query)['q'] == [keyword]
+    assert parse_qs(url.query)['scope'] == ['ori']
+    assert request.meta['keyword'] == keyword
+
+
+def test_search_page_resolves_mp4_in_original_and_forwarded_posts():
+    items = [entry['weibo'] for entry in make_spider().parse_weibo(make_resp(load_fixture('v3_0803_p1.html')))]
+    by_id = {item['id']: item for item in items}
+    urls = [item['video_url'] for item in items if item['video_url']]
+    assert urls and all(url.startswith('https://') and '.mp4?' in url and '&amp;' not in url for url in urls)
+    assert any(not item['video_url'] and by_id[item['retweet_id']]['video_url']
+               for item in items if item['retweet_id'] in by_id)
+
+
 def test_subdivision_triggers_on_big_page():
     """s-scroll 页数 >= 阈值(40)时触发按天细分,不再解析当前页。"""
     spider = make_spider()

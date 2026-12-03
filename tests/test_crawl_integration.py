@@ -8,7 +8,7 @@ import textwrap
 import pytest
 
 
-@pytest.mark.parametrize('mode', ['shared_image', 'without_urls', 'database_failure'])
+@pytest.mark.parametrize('mode', ['shared_image', 'without_urls', 'database_failure', 'video'])
 def test_image_storage_and_failure_shutdown_in_real_engine(tmp_path, mode):
     cookie_file = tmp_path / 'cookies.txt'
     cookie_file.write_text('SUB=test-one\nSUB=test-two\n', encoding='utf-8')
@@ -22,11 +22,23 @@ def test_image_storage_and_failure_shutdown_in_real_engine(tmp_path, mode):
         from scrapy.crawler import CrawlerProcess
         from scrapy.http import HtmlResponse, Response
         from scrapy import signals
+        from weibo import video
         import hashlib
+        from unittest.mock import Mock
 
         mode, database, cookie_file = sys.argv[1:]
         image_url = 'https://wx1.sinaimg.cn/large/offline-test.jpg'
         image_bytes = b'\\xff\\xd8\\xffoffline-image'
+        video_bytes = bytes.fromhex('00000018667479706d703432000000006d70343269736f6d')
+
+        def offline_video(url, **kwargs):
+            assert kwargs['stream'] and not kwargs['allow_redirects']
+            assert not any(k.lower() == 'cookie' for k in kwargs['headers'])
+            result = Mock(status_code=200 if url.endswith('/0.mp4') else 403,
+                          is_redirect=False, headers={'Content-Length': str(len(video_bytes))})
+            result.iter_content.return_value = [video_bytes[:4], video_bytes[4:]]
+            from contextlib import nullcontext
+            return nullcontext(result)
 
         class OfflineDownloader:
             downloads = 0
@@ -54,10 +66,10 @@ def test_image_storage_and_failure_shutdown_in_real_engine(tmp_path, mode):
                         'text': 'offline text', 'pics': [image_url],
                         'ip': 'offline',
                         'article_url': 'https://example.test/article',
-                        'video_url': 'https://example.test/video',
+                        'video_url': f'https://f.video.weibocdn.com/{index}.mp4' if mode == 'video' else 'https://example.test/video',
                     }}
 
-        process = CrawlerProcess({
+        settings = {
             'LOG_ENABLED': True,
             'LOG_LEVEL': 'ERROR',
             'WARN_ON_GENERATOR_RETURN_VALUE': False,
@@ -69,7 +81,7 @@ def test_image_storage_and_failure_shutdown_in_real_engine(tmp_path, mode):
             'SQLITE_DATABASE': database,
             'SQLITE_DROP_FIELDS': (['ip', 'pics', 'article_url', 'video_url',
                                     'weibo_image.url']
-                                   if mode == 'without_urls' else ['ip']),
+                                   if mode in ('without_urls', 'video') else ['ip']),
             'ITEM_PIPELINES': {
                 'weibo.pipelines.DuplicatesPipeline': 300,
                 'weibo.pipelines.MyImagesPipeline': 304,
@@ -79,7 +91,12 @@ def test_image_storage_and_failure_shutdown_in_real_engine(tmp_path, mode):
                 'weibo.middlewares.CookieMiddleware': 610,
                 '__main__.OfflineDownloader': 900,
             },
-        })
+        }
+        if mode == 'video':
+            settings['ADMIN_JOB_DIR'] = str(Path(database).parent)
+            settings['ITEM_PIPELINES']['weibo.video.VideoPipeline'] = 307
+            video.requests.get = offline_video
+        process = CrawlerProcess(settings)
         crawler = process.create_crawler(ProbeSpider)
         saved = []
 
@@ -109,9 +126,15 @@ def test_image_storage_and_failure_shutdown_in_real_engine(tmp_path, mode):
         assert len(associated_images) == len(images)
         assert all(row[0] == hashlib.sha256(image_url.encode('utf-8')).digest()
                    for row in image_keys)
-        if mode == 'without_urls':
+        if mode in ('without_urls', 'video'):
             assert not {'pics', 'article_url', 'video_url'} & columns
             assert 'url' not in image_columns
+        if mode == 'video':
+            videos = Path(database).parent / 'videos'
+            assert (videos / '0.mp4').read_bytes() == video_bytes
+            assert not (videos / '1.mp4').exists()
+            assert stats['video/saved'] == 1
+            assert stats['video/failed'] == 1
         print(json.dumps({
             'reason': stats.get('finish_reason'),
             'saved': len(saved),

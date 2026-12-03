@@ -34,6 +34,46 @@ def test_task_isolation_edit_and_recovery(tmp_path):
     assert recovered.snapshot()['jobs'][0]['path'] != recovered.snapshot()['jobs'][1]['path']
 
 
+def test_keyword_groups_are_preserved_and_combined_for_worker(tmp_path, monkeypatch):
+    manager = Manager(tmp_path)
+    manager.action(dict(op='create', **config(keyword1=' 北京\n天津\n北京 ', keyword2='洪涝\r\n积水\n\n')))
+    job = manager.state['jobs'][0]
+    expected = ['北京洪涝', '北京积水', '天津洪涝', '天津积水']
+    assert job['config']['keyword1'] == '北京\n天津'
+    assert job['config']['keyword2'] == '洪涝\n积水'
+    assert job['config']['keywords'].splitlines() == expected
+    manager.action(dict(op='cookie', value='SUB=test'))
+    monkeypatch.setattr('weibo.admin.server.subprocess.Popen', lambda *args, **kwargs: None)
+    manager.launch(job)
+    worker_config = json.loads((tmp_path / job['id'] / 'config.json').read_text(encoding='utf-8'))
+    assert worker_config['KEYWORD_LIST'] == expected
+
+
+def test_keyword_group_limits_and_single_group():
+    assert Manager.validate(config(keyword1='北京\n天津', keyword2=' '))['keywords'] == '北京\n天津'
+    assert Manager.validate(config())['keywords'] == '测试\n采集'
+    with pytest.raises(ValueError, match='至少填写'):
+        Manager.validate(config(keyword1=' ', keyword2='洪涝'))
+    with pytest.raises(ValueError, match='组合结果'):
+        Manager.validate(config(keyword1='\n'.join(f'地区{i}' for i in range(51)), keyword2='洪涝\n积水'))
+    with pytest.raises(ValueError, match='组合结果'):
+        Manager.validate(config(keyword1='北' * 200, keyword2='洪涝'))
+
+
+def test_keywords_cannot_be_changed_after_checkpoint_is_requeued(tmp_path):
+    manager = Manager(tmp_path)
+    manager.action(dict(op='create', **config(keyword1='北京', keyword2='洪涝')))
+    job = manager.state['jobs'][0]
+    assert manager.snapshot()['jobs'][0]['editable']
+    job['status'] = 'paused'
+    (tmp_path / job['id'] / 'checkpoint').mkdir(parents=True)
+    manager.action(dict(op='resume', id=job['id']))
+    assert not manager.snapshot()['jobs'][0]['editable']
+    with pytest.raises(ValueError, match='断点'):
+        manager.action(dict(op='edit', id=job['id'], **config(keyword1='天津', keyword2='积水')))
+    assert job['config']['keywords'] == '北京洪涝'
+
+
 @pytest.mark.parametrize('reason,next_runs', [('finished', True), ('startup_error', True),
                                            ('sqlite_error', False), ('cookies_exhausted', False)])
 def test_queue_only_advances_after_process_exit(tmp_path, monkeypatch, reason, next_runs):

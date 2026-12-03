@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import sqlite3
@@ -46,6 +47,28 @@ def initialize_auth(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
+def keyword_config(data):
+    # 兼容仍然提交最终关键词列表的调用方。
+    first_key = 'keyword1' if 'keyword1' in data or 'keyword2' in data else 'keywords'
+
+    def read_group(key):
+        value = data.get(key, '')
+        if not isinstance(value, str):
+            raise ValueError('请输入关键词文本')
+        words = list(dict.fromkeys(line.strip() for line in value.splitlines() if line.strip()))
+        if len(words) > 100 or any(len(word) > 200 for word in words):
+            raise ValueError('每组最多 100 个关键词，每个不超过 200 字')
+        return words
+
+    first, second = read_group(first_key), read_group('keyword2')
+    if not first:
+        raise ValueError('关键词 1 至少填写一项')
+    combined = dict.fromkeys(a + b for a in first for b in (second or ['']))
+    if len(combined) > 100 or any(len(word) > 200 for word in combined):
+        raise ValueError('组合结果最多 100 条，每条不超过 200 字')
+    return dict(keyword1='\n'.join(first), keyword2='\n'.join(second), keywords='\n'.join(combined))
+
+
 class Manager:
     def __init__(self, folder):
         self.folder = Path(folder).resolve()
@@ -72,6 +95,9 @@ class Manager:
             entry['revision'] = secrets.token_hex(8)
         atomic_json(self.folder / 'pool.json', self.state['cookies'])
 
+    def can_edit(self, job):
+        return job['status'] == 'queued' and not (self.folder / job['id'] / 'checkpoint').exists()
+
     def snapshot(self):
         with self.lock:
             result = json.loads(json.dumps(self.state))
@@ -87,6 +113,7 @@ class Manager:
                     cookie['last_used'] = status.get('updated')
             for job in result['jobs']:
                 folder = self.folder / job['id']
+                job['editable'] = self.can_edit(job)
                 job['path'] = str(folder / 'weibo.db')
                 try:
                     job['progress'] = json.loads((folder / 'progress.json').read_text(encoding='utf-8'))
@@ -105,9 +132,7 @@ class Manager:
 
     @staticmethod
     def validate(data):
-        keywords = [v.strip() for v in str(data.get('keywords', '')).splitlines() if v.strip()]
-        if not keywords or len(keywords) > 100 or any(len(v) > 200 for v in keywords):
-            raise ValueError('请输入 1—100 个关键词，每行一个，每个不超过 200 字')
+        keywords = keyword_config(data)
         start, end = date.fromisoformat(data['start']), date.fromisoformat(data['end'])
         if start > end:
             raise ValueError('开始日期不能晚于结束日期')
@@ -115,8 +140,9 @@ class Manager:
         delay, limit = float(data.get('delay', 10)), int(data.get('limit', 0))
         if kind not in range(7) or not 1 <= delay <= 3600 or not 0 <= limit <= 10000000:
             raise ValueError('任务参数超出范围')
-        return dict(keywords='\n'.join(keywords), start=str(start), end=str(end), kind=kind,
+        return dict(**keywords, start=str(start), end=str(end), kind=kind,
                     delay=delay, limit=limit, images=bool(data.get('images', True)),
+                    videos=bool(data.get('videos', False)),
                     proxy=str(data.get('proxy', '')).strip()[:2000])
 
     def action(self, data):
@@ -126,8 +152,8 @@ class Manager:
                 config = self.validate(data)
                 if op == 'edit':
                     job = next(j for j in self.state['jobs'] if j['id'] == data['id'])
-                    if job['status'] != 'queued':
-                        raise ValueError('仅待运行任务可以编辑')
+                    if not self.can_edit(job):
+                        raise ValueError('仅未开始的待运行任务可以编辑，请复制已有断点的任务')
                     job['config'] = config
                 else:
                     self.state['jobs'].append(dict(id=secrets.token_hex(8), status='queued', config=config))
@@ -231,6 +257,9 @@ class Manager:
         pipelines = {'weibo.pipelines.SQLitePipeline': 306}
         if config['images']:
             pipelines['weibo.pipelines.MyImagesPipeline'] = 300
+        if config.get('videos'):
+            # 先提交微博及图片，再保存独立视频文件。
+            pipelines['weibo.video.VideoPipeline'] = 307
         settings = dict(KEYWORD_LIST=config['keywords'].splitlines(), START_DATE=config['start'],
                         END_DATE=config['end'], WEIBO_TYPE=config['kind'], DOWNLOAD_DELAY=config['delay'],
                         LIMIT_RESULT=config['limit'], SQLITE_DATABASE=str(folder / 'weibo.db'),
@@ -283,6 +312,57 @@ class Handler(BaseHTTPRequestHandler):
         except (KeyError, ValueError):
             return False
 
+    def send_video(self, path, download):
+        try:
+            stream = path.open('rb')
+        except OSError:
+            return self.reply({'error': '视频无法读取'}, 404)
+        with stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end = 0, size - 1
+            requested = self.headers.get('Range')
+            status = 200
+            if requested:
+                bounds = re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})', requested)
+                if bounds and any(bounds.groups()):
+                    first, last = bounds.groups()
+                    if first:
+                        start = int(first)
+                        if last:
+                            end = min(end, int(last))
+                    else:
+                        start = max(0, size - int(last))
+                if not bounds or not any(bounds.groups()) or start > end:
+                    self.send_response(416)
+                    self.send_header('Content-Range', f'bytes */{size}')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                status = 206
+            remaining = end - start + 1
+            self.send_response(status)
+            self.send_header('Content-Type', 'video/mp4')
+            self.send_header('Content-Length', str(remaining))
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+            if status == 206:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            if download:
+                self.send_header('Content-Disposition', f'attachment; filename="{path.name}"')
+            self.end_headers()
+            stream.seek(start)
+            try:
+                while remaining:
+                    chunk = stream.read(min(remaining, 64 * 1024))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
     def do_GET(self):
         path = urlsplit(self.path)
         if path.path in ('/', '/app.js', '/style.css', '/viewer.js'):
@@ -291,6 +371,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply((Path(__file__).parent / 'static' / name).read_text(encoding='utf-8'), mime=mime + '; charset=utf-8')
         if not self.authenticated():
             return self.reply({'error': '请先登录'}, 401)
+        if path.path == '/api/video':
+            params = parse_qs(path.query)
+            try:
+                folder = viewer.task_folder(self.server.manager, params.get('job', [''])[0])
+                video = viewer.task_video(folder, params.get('id', [''])[0])
+            except viewer.ViewError as exc:
+                return self.reply({'error': str(exc)}, exc.status)
+            return self.send_video(video, download=params.get('download') == ['1'])
         if path.path in ('/api/posts', '/api/post', '/api/image'):
             params = {k:v[0] for k,v in parse_qs(path.query).items()}
             try:
@@ -298,7 +386,8 @@ class Handler(BaseHTTPRequestHandler):
                     if path.path == '/api/posts':
                         result = viewer.list_posts(conn, params)
                     elif path.path == '/api/post':
-                        result = viewer.detail(conn, params.get('id',''))
+                        folder = viewer.task_folder(self.server.manager, params.get('job',''))
+                        result = viewer.detail(conn, params.get('id',''), folder)
                     else:
                         body, mime, ext = viewer.picture(conn, params.get('id',''), params.get('seq',''), params.get('thumb') == '1')
                         result = None

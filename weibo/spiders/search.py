@@ -3,7 +3,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import scrapy
 
@@ -12,6 +12,7 @@ from scrapy.exceptions import CloseSpider
 from scrapy.utils.project import get_project_settings
 from weibo.items import WeiboItem
 from weibo.utils.cookie_manager import CookieManager
+from weibo.video import find_video
 
 
 class SearchSpider(scrapy.Spider):
@@ -72,13 +73,7 @@ class SearchSpider(scrapy.Spider):
                 keyword_list = util.get_keyword_list(keyword_list)
             except ValueError as exc:
                 raise CloseSpider(str(exc)) from exc
-        keywords = []
-        for keyword in keyword_list:
-            if not keyword:
-                continue
-            if len(keyword) > 2 and keyword[0] == '#' and keyword[-1] == '#':
-                keyword = '%23' + keyword[1:-1] + '%23'
-            keywords.append(keyword)
+        keywords = [keyword for keyword in keyword_list if keyword]
         if not keywords:
             raise CloseSpider('KEYWORD_LIST不能为空，请至少配置一个关键词')
         return keywords
@@ -175,7 +170,7 @@ class SearchSpider(scrapy.Spider):
         start_str = start_date.strftime('%Y-%m-%d') + '-0'
         end_str = end_date.strftime('%Y-%m-%d') + '-0'
         for keyword in self.keyword_list:
-            base_url = 'https://s.weibo.com/weibo?q=%s' % keyword
+            base_url = 'https://s.weibo.com/weibo?q=%s' % quote(keyword, safe='')
             url = base_url + self.weibo_type
             url += self.contain_type
             url += '&timescope=custom:{}:{}'.format(start_str, end_str)
@@ -474,20 +469,11 @@ class SearchSpider(scrapy.Spider):
                         re.sub(r'/.*?/', '/large/', pic, 1) for pic in pics
                     ]
                     pics = ['https://' + pic for pic in pics]
-                video_url = ''
-                is_exist_video = sel.xpath(
-                    './/div[@class="thumbnail"]//video-player').extract_first()
-                if is_exist_video:
-                    video_matches = re.findall(r'src:\'(.*?)\'', is_exist_video)
-                    if video_matches:
-                        video_url = video_matches[0].replace('&amp;', '&')
-                        video_url = 'http:' + video_url
+                weibo['video_url'] = find_video(sel, response.url, exclude_forwarded=True)
                 if not retweet_sel:
                     weibo['pics'] = pics
-                    weibo['video_url'] = video_url
                 else:
                     weibo['pics'] = []
-                    weibo['video_url'] = ''
                 weibo['retweet_id'] = ''
                 if retweet_sel and retweet_sel[0].xpath(
                         './/div[@node-type="feed_list_forwardContent"]/a[1]'):
@@ -545,7 +531,7 @@ class SearchSpider(scrapy.Spider):
                             './/p[@class="from"]/a[2]/text()').extract_first()
                         retweet['source'] = source if source else ''
                         retweet['pics'] = pics
-                        retweet['video_url'] = video_url
+                        retweet['video_url'] = find_video(retweet_sel[0], response.url)
                         retweet['retweet_id'] = ''
                         retweet['ip'] = ''
                         retweet['user_authentication'] = ''
